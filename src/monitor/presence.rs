@@ -58,7 +58,7 @@ enum Action {
     Unlock,
 }
 
-struct Monitor {
+pub struct Monitor {
     app: Application,
     target_app: String,
     child_rc: Rc<RefCell<Child>>,
@@ -69,10 +69,39 @@ struct Monitor {
     share: Share,
     /// PIDs a los que el usuario negó la cámara (no se vuelve a preguntar mientras sigan abiertos).
     denied: HashSet<u32>,
-    _hold: gtk4::gio::ApplicationHoldGuard,
+    _hold: Option<gtk4::gio::ApplicationHoldGuard>,
 }
 
 impl Monitor {
+    /// Detiene el monitor: cierra avisos y bloqueo, libera la cámara y reanuda la
+    /// app si estaba congelada. Lo usa el supervisor al cambiar de modo o al apagar
+    /// el interruptor global.
+    pub fn shutdown(&mut self) {
+        match std::mem::replace(&mut self.share, Share::Normal) {
+            Share::Prompting { prompt, .. } => prompt.close(),
+            Share::Yielded { notice, .. } => notice.close(),
+            Share::Normal => {}
+        }
+        if let Phase::Locked { screen, .. } = &self.phase {
+            screen.close();
+            super::resume_if_alive(&self.child_rc);
+        }
+        self.phase = Phase::Unlocked { last_seen: Instant::now() };
+        // Soltar el worker detiene su hilo y libera la cámara.
+        self.worker = None;
+        self._hold = None;
+    }
+
+    /// Aplica ajustes cambiados en caliente (umbrales, tiempos, política de vida).
+    pub fn apply_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+        if matches!(self.phase, Phase::Unlocked { .. }) {
+            if let Some(w) = &self.worker {
+                w.set_interval(self.check_interval());
+            }
+        }
+    }
+
     fn pid(&self) -> u32 {
         self.child_rc.borrow().id()
     }
@@ -242,6 +271,10 @@ impl Monitor {
 
     /// Procesa una observación. Devuelve `false` si el monitor debe terminar.
     fn handle(&mut self, this: &Weak<RefCell<Monitor>>, obs: Observation) -> bool {
+        // Monitor detenido por el supervisor: no procesar observaciones tardías.
+        if self.worker.is_none() {
+            return false;
+        }
         // Si la app objetivo terminó, apagamos cámara y monitor.
         if let Ok(Some(_)) = self.child_rc.borrow_mut().try_wait() {
             if let Phase::Locked { screen, .. } = &self.phase {
@@ -340,14 +373,14 @@ pub fn start_presence_monitor(
     child_rc: Rc<RefCell<Child>>,
     settings: Settings,
     template: Vec<f32>,
-) {
+) -> Rc<RefCell<Monitor>> {
     let (tx, rx) = glib::MainContext::channel::<Observation>(glib::Priority::DEFAULT);
     let interval = Duration::from_secs(settings.presence_check_interval_secs.max(1) as u64);
     let device = settings.camera_device.clone();
     let worker = VisionWorker::spawn(settings.camera_device.clone(), Settings::models_dir(), interval, tx);
 
     let monitor = Rc::new(RefCell::new(Monitor {
-        _hold: app.hold(),
+        _hold: Some(app.hold()),
         app,
         target_app,
         child_rc,
@@ -371,6 +404,7 @@ pub fn start_presence_monitor(
 
     watch_camera_opens(&device, weak.clone());
 
+    let handle = monitor.clone();
     rx.attach(None, move |obs| {
         let keep_going = monitor.borrow_mut().handle(&weak, obs);
         if keep_going {
@@ -379,6 +413,7 @@ pub fn start_presence_monitor(
             glib::ControlFlow::Break
         }
     });
+    handle
 }
 
 /// Avisa de cada apertura del dispositivo de cámara (inotify `IN_OPEN`) para

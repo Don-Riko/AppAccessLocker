@@ -30,7 +30,14 @@ fn main() {
     });
 
     app.connect_activate(move |app| {
-        if !security::has_pin_setup() {
+        let settings = config::settings::Settings::load();
+        if !target_app.is_empty() && !settings.enabled {
+            // Interruptor global apagado: la app arranca sin pedir clave. El
+            // supervisor sigue atento por si se vuelve a encender.
+            if let Err(e) = monitor::supervisor::launch(app, &target_app, &app_args) {
+                eprintln!("Error al lanzar {}: {}", target_app, e);
+            }
+        } else if !security::has_pin_setup() {
             gui::setup::show_setup_window(app);
         } else if target_app.is_empty() {
             gui::manage::show_manage_window(app);

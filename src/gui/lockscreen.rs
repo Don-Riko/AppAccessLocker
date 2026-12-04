@@ -2,14 +2,16 @@ use gtk4::prelude::*;
 use libadwaita::Application;
 use gtk4::{ApplicationWindow, Box, Button, Orientation, PasswordEntry, Label};
 use std::rc::Rc;
-use std::cell::{Cell, RefCell};
-use std::process::{Command, Child};
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 /// Tiempo máximo desde el último reconocimiento facial durante el cual el PIN sigue habilitado.
 const FACE_GRACE: Duration = Duration::from_secs(3);
 
-pub fn show_lockscreen(app: &Application, target_app: String, child_rc: Rc<RefCell<Child>>) {
+/// Lockscreen del modo Clásico. Con la clave correcta llama a `on_unlock`; es el
+/// monitor quien reanuda la app y cierra la ventana, que se devuelve para que
+/// pueda cerrarla también si se cambia de modo mientras está bloqueada.
+pub fn show_lockscreen(app: &Application, target_app: &str, on_unlock: Rc<dyn Fn()>) -> ApplicationWindow {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Bloqueo por Inactividad")
@@ -19,47 +21,37 @@ pub fn show_lockscreen(app: &Application, target_app: String, child_rc: Rc<RefCe
     vbox.set_valign(gtk4::Align::Center);
     vbox.set_halign(gtk4::Align::Center);
 
+    let kind = crate::config::settings::Settings::load().credential_kind;
     let idle_secs = crate::monitor::activity::IDLE_LIMIT_MS / 1000;
     let label = Label::new(Some(&format!("Inactividad de {}s alcanzada.\nDesbloquear {}:", idle_secs, target_app)));
     let pin_entry = PasswordEntry::new();
+    pin_entry.set_placeholder_text(Some(kind.title()));
     pin_entry.set_activates_default(true);
 
     let unlock_btn = Button::with_label("Desbloquear");
     window.set_default_widget(Some(&unlock_btn));
 
-    let window_clone = window.clone();
     let value = pin_entry.clone();
-    let app_clone = app.clone();
-    let target_clone = target_app.clone();
-    
     unlock_btn.connect_clicked(move |_| {
         let pin = value.text().to_string();
-        
         if crate::security::validate_pin(&pin) {
-            // 1. DESCONGELAMOS LA APP OBJETIVO
-            let pid = child_rc.borrow().id();
-            Command::new("kill").args(["-CONT", &pid.to_string()]).spawn().ok();
-            
-            // 2. Reiniciamos el monitor de inactividad
-            crate::monitor::activity::start_idle_monitor(app_clone.clone(), target_clone.clone(), child_rc.clone());
-            
-            // 3. Cerramos el lockscreen
-            window_clone.close();
+            on_unlock();
         } else {
             value.set_text("");
-            println!("PIN Incorrecto");
+            println!("Clave incorrecta");
         }
     });
 
     vbox.append(&label);
     vbox.append(&pin_entry);
     vbox.append(&unlock_btn);
-    
+
     window.set_child(Some(&vbox));
     window.set_fullscreened(true);
     // Quitamos los controles de la ventana para que no puedan cerrarla con la X
-    window.set_decorated(false); 
+    window.set_decorated(false);
     window.present();
+    window
 }
 
 /// Lockscreen del modo Autenticador: muestra el estado de la cámara/verificación
@@ -96,11 +88,12 @@ impl PresenceLockscreen {
         let camera_note = Label::new(Some("📷 Cámara activa para reconocimiento facial"));
         camera_note.add_css_class("dim-label");
 
+        let kind = crate::config::settings::Settings::load().credential_kind;
         let pin_entry = PasswordEntry::new();
-        pin_entry.set_placeholder_text(Some("PIN (requiere rostro registrado)"));
+        pin_entry.set_placeholder_text(Some(&format!("{} (requiere rostro registrado)", kind.title())));
         pin_entry.set_activates_default(true);
 
-        let unlock_btn = Button::with_label("Desbloquear con PIN");
+        let unlock_btn = Button::with_label(&format!("Desbloquear con {}", kind.title()));
         window.set_default_widget(Some(&unlock_btn));
 
         // El PIN solo se acepta si el rostro registrado fue reconocido hace poco.
@@ -114,7 +107,7 @@ impl PresenceLockscreen {
             let verified = face_ok.get().map_or(false, |t| t.elapsed() <= FACE_GRACE);
             if !verified {
                 value.set_text("");
-                println!("PIN rechazado: rostro registrado no verificado");
+                println!("Clave rechazada: rostro registrado no verificado");
                 return;
             }
             let pin = value.text().to_string();
@@ -122,7 +115,7 @@ impl PresenceLockscreen {
                 on_pin_unlock();
             } else {
                 value.set_text("");
-                println!("PIN Incorrecto");
+                println!("Clave incorrecta");
             }
         });
 
