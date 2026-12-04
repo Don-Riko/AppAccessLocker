@@ -12,3 +12,17 @@ pub fn validate_pin(pin: &str) -> bool {
         false
     }
 }
+
+/// Sustituye la clave de acceso. Exige la clave actual y comprueba, leyéndola de
+/// vuelta del keyring, que la nueva quedó guardada. Las reglas de formato (PIN o
+/// contraseña) las valida quien llama con `CredentialKind::validate_new`.
+pub fn change_credential(current: &str, new: &str) -> Result<(), String> {
+    if !validate_pin(current) {
+        return Err("La clave actual no es correcta.".into());
+    }
+    setup_new_pin(new)?;
+    if !validate_pin(new) {
+        return Err("No se pudo comprobar la clave nueva tras guardarla; revisa el keyring.".into());
+    }
+    Ok(())
+}
