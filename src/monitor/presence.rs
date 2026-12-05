@@ -69,6 +69,8 @@ pub struct Monitor {
     share: Share,
     /// PIDs a los que el usuario negó la cámara (no se vuelve a preguntar mientras sigan abiertos).
     denied: HashSet<u32>,
+    /// El worker está detectando manos (solo durante un gesto de mano del candado).
+    hands_on: bool,
     _hold: Option<gtk4::gio::ApplicationHoldGuard>,
 }
 
@@ -253,7 +255,8 @@ impl Monitor {
         if let Some(w) = &self.worker {
             w.set_interval(LOCKED_INTERVAL);
         }
-        let liveness = LivenessCheck::new(self.settings.liveness_policy, self.settings.face_strong_threshold);
+        let use_hands = self.settings.hand_gestures && Settings::hand_models_present();
+        let liveness = LivenessCheck::new(self.settings.liveness_policy, self.settings.face_strong_threshold, use_hands);
         self.phase = Phase::Locked { screen, liveness };
     }
 
@@ -267,6 +270,17 @@ impl Monitor {
             w.set_interval(self.check_interval());
         }
         self.phase = Phase::Unlocked { last_seen: Instant::now() };
+    }
+
+    /// Enciende la detección de manos solo mientras el candado pide un gesto de mano.
+    fn sync_hands(&mut self) {
+        let need = matches!(&self.phase, Phase::Locked { liveness, .. } if liveness.needs_hand());
+        if need != self.hands_on {
+            self.hands_on = need;
+            if let Some(w) = &self.worker {
+                w.set_hands(need);
+            }
+        }
     }
 
     /// Procesa una observación. Devuelve `false` si el monitor debe terminar.
@@ -295,10 +309,18 @@ impl Monitor {
         };
         if std::env::var_os("AAL_DEBUG").is_some() {
             match &obs {
-                Observation::Face { score, metrics, embedding } => eprintln!(
-                    "[presence] rostro ancho={:.0}px score={score:.2} yaw={:+.2} sim={:.3} reconocido={seen}",
-                    metrics.face_width, metrics.yaw, cosine_similarity(&self.template, embedding)
-                ),
+                Observation::Face { score, metrics, embedding, hand } => {
+                    eprintln!(
+                        "[presence] rostro ancho={:.0}px score={score:.2} yaw={:+.2} sim={:.3} reconocido={seen}",
+                        metrics.face_width, metrics.yaw, cosine_similarity(&self.template, embedding)
+                    );
+                    if let Some(h) = hand {
+                        eprintln!(
+                            "[presence] mano conf={:.2} ratios={:.2?} dedos={:?}",
+                            h.confidence, h.extension_ratios(), h.fingers()
+                        );
+                    }
+                }
                 Observation::NoFace => eprintln!("[presence] sin rostro"),
                 Observation::Error(_) => {}
             }
@@ -326,9 +348,9 @@ impl Monitor {
             Phase::Locked { screen, liveness } => {
                 screen.set_face_recognized(seen);
                 match obs {
-                Observation::Face { metrics, embedding, .. } => {
+                Observation::Face { metrics, embedding, hand, .. } => {
                     let similarity = cosine_similarity(&self.template, &embedding);
-                    match liveness.feed(&metrics, similarity, seen) {
+                    match liveness.feed(&metrics, similarity, seen, hand.as_ref()) {
                         Verdict::Passed => Action::Unlock,
                         Verdict::Pending(text) => {
                             screen.set_status(&text);
@@ -360,6 +382,7 @@ impl Monitor {
             Action::Unlock => self.unlock(),
             Action::None => {}
         }
+        self.sync_hands();
         true
     }
 }
@@ -390,6 +413,7 @@ pub fn start_presence_monitor(
         phase: Phase::Unlocked { last_seen: Instant::now() },
         share: Share::Normal,
         denied: HashSet::new(),
+        hands_on: false,
     }));
 
     let weak = Rc::downgrade(&monitor);

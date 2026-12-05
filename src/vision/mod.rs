@@ -2,6 +2,7 @@
 //! embedding facial (MobileFaceNet, 512-d). Inferencia con `tract-onnx`, sin
 //! dependencias nativas. Modelos del paquete `buffalo_sc` de insightface.
 
+pub mod hand;
 pub mod liveness;
 pub mod worker;
 

@@ -6,6 +6,7 @@
 //! La cámara se libera cuando el hilo termina (al soltar `VisionWorker`).
 
 use crate::camera::Camera;
+use crate::vision::hand::{HandEngine, HandPose};
 use crate::vision::liveness::FaceMetrics;
 use crate::vision::FaceEngine;
 use std::path::PathBuf;
@@ -16,8 +17,9 @@ use std::time::{Duration, Instant};
 /// Resultado de una comprobación de la cámara.
 #[derive(Debug, Clone)]
 pub enum Observation {
-    /// Se detectó un rostro válido.
-    Face { score: f32, metrics: FaceMetrics, embedding: Vec<f32> },
+    /// Se detectó un rostro válido. `hand` solo se rellena mientras se piden gestos de
+    /// mano (ver `VisionWorker::set_hands`).
+    Face { score: f32, metrics: FaceMetrics, embedding: Vec<f32>, hand: Option<HandPose> },
     /// La cámara funciona pero no hay rostro.
     NoFace,
     /// Fallo de cámara o de inferencia (se reintenta en el siguiente ciclo).
@@ -29,6 +31,8 @@ enum Command {
     /// Libera la cámara y deja de observar hasta recibir `Resume`.
     Pause,
     Resume,
+    /// Activa o desactiva la detección de manos (cuesta ~50 ms por lectura).
+    SetHands(bool),
     Stop,
 }
 
@@ -67,6 +71,8 @@ impl VisionWorker {
                 let mut camera: Option<Camera> = None;
                 let mut next_tick = Instant::now();
                 let mut paused = false;
+                let mut hands_on = false;
+                let mut hand_engine: Option<HandEngine> = None;
 
                 loop {
                     let wait = next_tick.saturating_duration_since(Instant::now());
@@ -87,6 +93,17 @@ impl VisionWorker {
                             next_tick = Instant::now();
                             continue;
                         }
+                        Ok(Command::SetHands(on)) => {
+                            // Los modelos de manos se cargan la primera vez que se piden.
+                            if on && hand_engine.is_none() {
+                                match HandEngine::load(&models_dir) {
+                                    Ok(e) => hand_engine = Some(e),
+                                    Err(e) => eprintln!("[vision] manos no disponibles: {e}"),
+                                }
+                            }
+                            hands_on = on && hand_engine.is_some();
+                            continue;
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                     next_tick = Instant::now() + interval;
@@ -94,7 +111,8 @@ impl VisionWorker {
                         continue;
                     }
 
-                    let obs = observe(&mut camera, &engine, &device);
+                    let hands = if hands_on { hand_engine.as_ref() } else { None };
+                    let obs = observe(&mut camera, &engine, hands, &device);
                     if sink.send(obs).is_err() {
                         break; // El receptor GTK ya no existe.
                     }
@@ -115,6 +133,11 @@ impl VisionWorker {
         let _ = self.cmd_tx.send(Command::Resume);
     }
 
+    /// Activa o desactiva la detección de manos en cada lectura.
+    pub fn set_hands(&self, on: bool) {
+        let _ = self.cmd_tx.send(Command::SetHands(on));
+    }
+
     /// Cambia el intervalo entre comprobaciones (aplica de inmediato).
     pub fn set_interval(&self, interval: Duration) {
         let _ = self.cmd_tx.send(Command::SetInterval(interval));
@@ -130,7 +153,7 @@ impl Drop for VisionWorker {
     }
 }
 
-fn observe(camera: &mut Option<Camera>, engine: &FaceEngine, device: &str) -> Observation {
+fn observe(camera: &mut Option<Camera>, engine: &FaceEngine, hands: Option<&HandEngine>, device: &str) -> Observation {
     if camera.is_none() {
         match Camera::open(device) {
             Ok(c) => *camera = Some(c),
@@ -147,7 +170,14 @@ fn observe(camera: &mut Option<Camera>, engine: &FaceEngine, device: &str) -> Ob
     };
     match engine.detect(&img) {
         Ok(Some(face)) => match engine.embed(&img, &face) {
-            Ok(embedding) => Observation::Face { score: face.score, metrics: face.metrics(), embedding },
+            Ok(embedding) => {
+                // Un fallo del detector de manos no invalida la lectura del rostro.
+                let hand = hands.and_then(|h| h.detect(&img).unwrap_or_else(|e| {
+                    eprintln!("[vision] error en manos: {e}");
+                    None
+                }));
+                Observation::Face { score: face.score, metrics: face.metrics(), embedding, hand }
+            }
             Err(e) => Observation::Error(e.to_string()),
         },
         Ok(None) => Observation::NoFace,

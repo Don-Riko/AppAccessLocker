@@ -133,7 +133,7 @@ impl Default for Settings {
             face_match_threshold: 0.40,
             face_strong_threshold: 0.60,
             liveness_policy: LivenessPolicy::Uncertain,
-            hand_gestures: true,
+            hand_gestures: false, // se activa desde la ventana de configuración tras calibrar
         }
     }
 }

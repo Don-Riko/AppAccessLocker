@@ -174,7 +174,7 @@ pub fn show_enroll_window(app: &Application, on_finished: Rc<dyn Fn(bool)>) {
                 return glib::ControlFlow::Break;
             }
             match obs {
-                Observation::Face { score, metrics, embedding } => {
+                Observation::Face { score, metrics, embedding, .. } => {
                     if score >= MIN_SCORE && st.accepts(&metrics, &embedding) {
                         st.push(embedding);
                     }
