@@ -1,27 +1,31 @@
 # AppAccessLocker (AAL)
 
-Wrapper nativo para **Fedora 45 / GNOME (Wayland)** que exige un PIN antes de abrir una
-aplicación y la **congela** cuando dejas de usarla, volviendo a pedir
-autenticación para reanudarla. Tiene dos modos de bloqueo:
+Wrapper nativo para **Fedora 45 / GNOME (Wayland)** que exige una clave (PIN
+numérico o contraseña) antes de abrir una aplicación y la **congela** cuando
+dejas de usarla, volviendo a pedir autenticación para reanudarla. Tiene dos
+modos de bloqueo, que se pueden cambiar **en vivo**, y un interruptor global:
 
 | Modo | Qué vigila | Cuándo bloquea | Cómo desbloquea |
 |---|---|---|---|
-| **Clásico** (por defecto) | Inactividad de teclado/ratón (`org.gnome.Mutter.IdleMonitor`) | 30 s sin actividad | PIN |
-| **Autenticador** | La **cámara**: ¿está el usuario registrado frente al equipo? | 3 s sin reconocerte (comprueba cada 1 s) | **Automático** al reconocerte de frente; el PIN solo se habilita si la cámara reconoce tu rostro |
+| **Clásico** (por defecto) | Inactividad de teclado/ratón (`org.gnome.Mutter.IdleMonitor`) | 30 s sin actividad | Clave |
+| **Autenticador** | La **cámara**: ¿está el usuario registrado frente al equipo? | 3 s sin reconocerte (comprueba cada 1 s) | **Automático** al reconocerte de frente; la clave solo se habilita si la cámara reconoce tu rostro |
 
 Cómo funciona: en lugar de lanzar la app directamente, se lanza a través del
-binario `app-access-locker`, que muestra una ventana de login. Si el PIN es
-correcto, arranca la app real y monta el monitor del modo activo. Al bloquear,
-envía `SIGSTOP` al proceso y muestra un lockscreen a pantalla completa; al
+binario `app-access-locker`, que muestra una ventana de login. Si la clave es
+correcta, arranca la app real y un **supervisor** mantiene el monitor del modo
+activo, releyendo la configuración cada pocos segundos (ver
+[sección 4](#interruptor-global-y-cambios-en-vivo)). Al bloquear, envía
+`SIGSTOP` al proceso y muestra un lockscreen a pantalla completa; al
 autenticar envía `SIGCONT` y reanuda.
 
 ```
-usuario → app-access-locker /ruta/app [args] → [PIN] → app real
+usuario → app-access-locker /ruta/app [args] → [clave] → app real
                                                   ↑ (inactividad | usuario ausente) SIGSTOP → lockscreen → SIGCONT
 ```
 
-Ejecutado **sin argumentos**, abre la ventana de **configuración**: elegir el
-modo, registrar/eliminar el rostro y ajustar el candado de confirmación.
+Ejecutado **sin argumentos**, abre la ventana de **configuración**, protegida
+con tu clave: interruptor global, modo de bloqueo, candado de confirmación,
+rostro registrado y cambio de clave.
 
 ---
 
@@ -53,6 +57,15 @@ sudo dnf install gnome-keyring        # proveedor Secret Service para el crate `
   unzip -o buffalo_sc.zip && rm buffalo_sc.zip
   ls   # det_500m.onnx  w600k_mbf.onnx
   ```
+- **Gestos de mano (opcional, experimental)**: dos modelos ONNX de MediaPipe
+  (≈8 MB, licencia Apache 2.0, vía opencv_zoo) en la misma carpeta:
+  ```bash
+  cd ~/.local/share/appaccesslocker/models
+  base=https://huggingface.co/opencv
+  curl -LO $base/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx
+  curl -LO $base/handpose_estimation_mediapipe/resolve/main/handpose_estimation_mediapipe_2023feb.onnx
+  ```
+  Sin ellos, el candado usa solo gestos de cabeza.
 - **Sin dependencias nativas nuevas**: la captura (V4L2) y la inferencia (ONNX)
   van en Rust puro (`linuxvideo`, `tract-onnx`). No requiere OpenCV, clang,
   libv4l ni onnxruntime.
@@ -101,34 +114,64 @@ command -v app-access-locker
 
 ## 4. Configuración inicial
 
-En el **primer arranque**, si no hay PIN configurado, se abre la ventana de
-configuración de PIN:
+En el **primer arranque**, si no hay clave configurada, se abre la ventana de
+creación de clave:
 
 ```bash
-app-access-locker            # sin argumentos → setup del PIN / ventana de configuración
+app-access-locker            # sin argumentos → crear clave / ventana de configuración
 ```
 
-Introduce un PIN y pulsa **Guardar PIN**. Se almacena en el keyring del usuario
-mediante `argon2` (hash) + `keyring` (Secret Service). Reinicia tras
-configurarlo.
+Elige el tipo, escríbela dos veces y pulsa **Guardar clave**:
 
-Con el PIN ya creado, `app-access-locker` sin argumentos abre la **ventana de
-configuración**, con tres bloques:
+| Tipo | Reglas al crearla |
+|---|---|
+| **PIN numérico** (por defecto) | Solo dígitos, de 4 a 12 |
+| **Contraseña** | De 8 a 128 caracteres |
 
-1. **Modo de bloqueo**: Clásico (temporizador) o Autenticador (cámara).
-2. **Candado de confirmación** (solo modo Autenticador): cuándo exigir un gesto
-   aleatorio tras reconocerte. Ver [sección 6](#6-modo-autenticador-cámara).
-3. **Rostro registrado**: registrar, volver a registrar o eliminar tu rostro.
+Se almacena en el keyring del usuario mediante `argon2` (hash) + `keyring`
+(Secret Service); el tipo se guarda en `settings.json`. Vuelve a abrir la
+aplicación tras crearla.
+
+Con la clave ya creada, `app-access-locker` sin argumentos abre la **ventana de
+configuración**. **Pide la clave para entrar** (tras 5 fallos se bloquea 30 s),
+así que ni el interruptor global ni el resto de ajustes se pueden tocar con el
+rostro. Tiene estos bloques; **cada control guarda al instante** y lo confirma
+releyendo el archivo, no hay botón «Guardar»:
+
+1. **Protección activa**: el interruptor global.
+2. **Modo de bloqueo**: Clásico (temporizador) o Autenticador (cámara). No deja
+   activar el Autenticador sin rostro registrado o sin los modelos.
+3. **Candado de confirmación** (solo modo Autenticador): cuándo exigir gestos
+   aleatorios tras reconocerte, y si incluyen un gesto de mano. Ver
+   [sección 6](#6-modo-autenticador-cámara).
+4. **Rostro registrado**: registrar, volver a registrar o eliminar tu rostro.
+5. **Clave de acceso**: cambiarla (pide la actual) y elegir PIN o contraseña.
+
+### Interruptor global y cambios en vivo
+
+- **Protección activa = apagada**: las apps se abren **sin pedir clave** y sin
+  monitor, y las que estaban bloqueadas se reanudan al instante. Si se vuelve
+  a encender, las apps abiertas empiezan a vigilarse de nuevo (la que se abrió
+  mientras estaba apagada no vuelve a pedir la clave de entrada).
+- Cada app protegida tiene un **supervisor** que relee `settings.json` cada 2 s.
+  Cambiar de modo, apagar el interruptor o cambiar de cámara se aplica **a las
+  apps ya abiertas**, sin reabrirlas. Un archivo ilegible o a medias se ignora
+  (se conserva la última configuración válida) y el guardado es atómico.
+- Si el modo Autenticador no tiene rostro o modelos, se cae al modo **Clásico**,
+  nunca a «sin bloqueo»; se reevalúa cada 10 s por si lo corriges después.
+
+> Tras **actualizar el binario**, las apps ya abiertas siguen con el wrapper
+> anterior hasta que las cierres y las vuelvas a abrir.
 
 ### Registrar el rostro (modo Autenticador)
 
 Pulsa **Registrar rostro…** y sigue las instrucciones en pantalla con buena
 iluminación: 5 muestras **de frente**, 3 con la **cabeza girada** y 3 de frente
 otra vez (unos 5–10 s). El giro también sirve como verificación de vida durante
-el registro. Después marca **Autenticador** y pulsa **Guardar**.
+el registro. Después marca **Autenticador**.
 
 **Privacidad:** solo se guarda una *firma numérica* del rostro (vector de 512
-números) en el keyring, junto al PIN. **Nunca se almacenan imágenes.** La
+números) en el keyring, junto a la clave. **Nunca se almacenan imágenes.** La
 cámara solo se enciende en modo Autenticador, mientras una app protegida está
 abierta, y el lockscreen avisa de que está activa.
 
@@ -169,7 +212,7 @@ del sistema lo sobrescribe solo para tu usuario.
    update-desktop-database ~/.local/share/applications
    ```
 
-A partir de ahora, abrir Chrome desde el menú pedirá el PIN. Repite el proceso
+A partir de ahora, abrir Chrome desde el menú pedirá la clave. Repite el proceso
 para cada app que quieras proteger. Para **desbloquear** una app, borra su
 `.desktop` de `~/.local/share/applications/`.
 
@@ -185,7 +228,7 @@ update-desktop-database ~/.local/share/applications
 > ⚠️ **Acciones del lanzador (`[Desktop Action …]`).** Muchos `.desktop` tienen
 > entradas extra (p. ej. *New Window*, *New Incognito Window*, *New Empty
 > Window*) con su **propio `Exec=`**, accesibles con clic derecho en el dock.
-> Si no las envuelves también, abren la app **sin PIN**. Revisa todas:
+> Si no las envuelves también, abren la app **sin clave**. Revisa todas:
 > ```bash
 > grep -n '^Exec=' ~/.local/share/applications/code.desktop
 > ```
@@ -229,11 +272,17 @@ congela y aparece el lockscreen.
 
 1. **Identidad frontal**: debes verte de frente y ser reconocido en 3 lecturas
    seguidas (el muestreo sube a 2/s mientras está bloqueada).
-2. **Candado de confirmación** (según política): una instrucción **aleatoria**
-   en pantalla que una foto o un vídeo grabado no pueden acatar a tiempo:
-   *Gira la cabeza hacia TU IZQUIERDA / TU DERECHA*, *Inclina la cabeza hacia
-   un hombro* o *Acércate a la cámara*. Tienes 12 s; después debes volver a la
-   posición neutra. Tras 3 instrucciones fallidas se remite al PIN.
+2. **Candado de confirmación** (según política): instrucciones **aleatorias**
+   en pantalla que una foto o un vídeo grabado no pueden acatar a tiempo.
+   - *Gesto de cabeza* (siempre): *Gira la cabeza hacia TU IZQUIERDA / TU
+     DERECHA*, *Inclina la cabeza hacia un hombro* o *Acércate a la cámara*.
+     Tienes 12 s; después debes volver a la posición neutra.
+   - *Gesto de mano* (opcional, ver abajo): **antes** del de cabeza, muestra con
+     la mano *palma abierta*, *puño*, *solo el índice*, *dos dedos* (índice y
+     corazón) o *tres dedos* (índice, corazón y anular). Debe mantenerse en 2
+     lecturas seguidas y con tu rostro reconocido en el mismo fotograma.
+
+   Tras 3 instrucciones fallidas en un paso se remite a la clave.
 
 | Política (`liveness_policy`) | Cuándo pide el gesto |
 |---|---|
@@ -241,14 +290,31 @@ congela y aparece el lockscreen.
 | `uncertain` (por defecto) | Si la similitud media < `face_strong_threshold` (0.60), o al azar 1 de cada 4 |
 | `never` | Nunca: basta reconocerte de frente |
 
-Mientras sigas frente a la cámara, la app permanece abierta. El **PIN** es
+Mientras sigas frente a la cámara, la app permanece abierta. La **clave** es
 un respaldo, pero **solo se habilita mientras la cámara reconoce el rostro
-registrado**: la caja de PIN y el botón permanecen desactivados en caso
+registrado**: la caja de clave y el botón permanecen desactivados en caso
 contrario, y el clic vuelve a comprobarlo (con 3 s de tolerancia desde el
 último reconocimiento). Un rostro ajeno, o la ausencia de rostro, **no pueden
-saltarse la barrera facial con el PIN**. Con la cámara tapada, sin luz o
-averiada no se puede desbloquear; en ese caso cierra la app protegida desde
-otra terminal (`pkill`) o cambia a modo Clásico en la configuración.
+saltarse la barrera facial con la clave**. Con la cámara tapada, sin luz o
+averiada no se puede desbloquear la app bloqueada; en ese caso cambia a modo
+Clásico o apaga la protección desde la ventana de configuración (que pide la
+clave, **no** el rostro), o cierra la app protegida desde otra terminal
+(`pkill`).
+
+### Gestos de mano (experimental)
+
+Opción **«Incluir un gesto de mano y dedos»** de la ventana de configuración
+(`hand_gestures`), **desactivada por defecto**. Usa el detector de palma y los
+21 puntos de la mano de MediaPipe sobre `tract-onnx`, y solo se ejecuta
+mientras el paso activo del candado es un gesto de mano. Un dedo largo cuenta
+como extendido si la distancia de su punta a la muñeca supera en más de 1,25
+veces la de su articulación media (PIP). **El pulgar no se evalúa** (con una
+sola cámara su estado es ambiguo).
+
+> ⚠️ **Sin calibrar.** El umbral de 1,25 solo se ha comprobado sobre una foto de
+> un puño (clasificada bien); falta validarlo con mano real y con distintas
+> luces. Actívala y pruébala antes de depender de ella: si los gestos no se
+> reconocen, el candado remite a la clave tras 3 intentos por paso.
 
 ### Uso de la cámara por otras apps
 
@@ -280,18 +346,22 @@ dura la suspensión la app protegida queda **sin protección** por diseño.
 
 ```json
 {
+  "enabled": true,                       // interruptor global (apagado: sin clave ni vigilancia)
+  "credential_kind": "pin",              // "pin" | "password": solo afecta a las reglas al crearla y a los textos
   "lock_mode": "authenticator",          // "classic" | "authenticator"
   "camera_device": "/dev/video0",
   "presence_check_interval_secs": 1,     // cada cuánto se comprueba la presencia
   "presence_lock_after_secs": 3,         // segundos sin reconocerte antes de bloquear
   "face_match_threshold": 0.4,           // similitud mínima para "eres tú"
   "face_strong_threshold": 0.6,          // similitud a partir de la cual no se pide gesto (uncertain)
-  "liveness_policy": "uncertain"         // "always" | "uncertain" | "never"
+  "liveness_policy": "uncertain",        // "always" | "uncertain" | "never"
+  "hand_gestures": false                 // añadir un gesto de mano al candado (experimental)
 }
 ```
 
-El modo y la política se cambian desde la ventana de configuración; el resto,
-editando el archivo. Se aplica a las apps que se abran a partir de entonces.
+El interruptor, el modo, la política, los gestos de mano y la clave se cambian
+desde la ventana de configuración; el resto, editando el archivo. Los cambios
+se aplican **en vivo** a las apps ya abiertas en unos 2 s.
 
 ### Ajuste del bloqueo por inactividad (modo Clásico)
 
@@ -312,18 +382,20 @@ git clone https://github.com/Don-Riko/AppAccessLocker.git && cd AppAccessLocker
 sudo dnf install cargo rustc gtk4-devel libadwaita-devel gnome-keyring
 cargo build --release
 install -Dm755 target/release/app-access-locker ~/.local/bin/app-access-locker
-app-access-locker                      # configura el PIN inicial
+app-access-locker                      # crea la clave inicial (PIN o contraseña)
 # lanzador + icono de AAL y un .desktop wrapper por cada app a proteger (sección 5)
 
 # Opcional, modo Autenticador:
 mkdir -p ~/.local/share/appaccesslocker/models && cd $_
 curl -L -o buffalo_sc.zip https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip
 unzip -o buffalo_sc.zip && rm buffalo_sc.zip && cd -
-app-access-locker                      # Registrar rostro… → Autenticador → Guardar
+app-access-locker                      # Registrar rostro… → Autenticador (guarda al instante)
+
+# Opcional, gestos de mano (experimental): modelos de la sección 1
 ```
 
 El rostro se registra **por máquina y usuario** (vive en su keyring), igual que
-el PIN.
+la clave.
 
 ---
 
@@ -340,9 +412,20 @@ el PIN.
   da solo 5 puntos (ojos, nariz, comisuras): no se pueden exigir parpadeos,
   guiños ni gestos de boca; haría falta un modelo de landmarks adicional.
 - **Autenticador / condiciones**: con poca luz, contraluz fuerte o la cámara
-  tapada el usuario no se reconoce y la app se bloquea (fail-closed). Como el
-  PIN exige también reconocer el rostro, no hay desbloqueo hasta que la cámara
-  vuelva a verte.
+  tapada el usuario no se reconoce y la app se bloquea (fail-closed). Como la
+  clave exige también reconocer el rostro en el lockscreen, no hay desbloqueo
+  hasta que la cámara vuelva a verte (la ventana de configuración sí admite la
+  clave sola, para cambiar de modo).
+- **Dos apps protegidas a la vez en modo Autenticador**: la cámara solo admite
+  un proceso, y AAL ignora a propósito a otras instancias de sí mismo. La
+  primera que abre la cámara la conserva; la segunda recibe «dispositivo
+  ocupado», se bloquea y, al exigir reconocer el rostro, no puede desbloquearse.
+  Mientras esto no se resuelva, usa el modo Clásico si proteges varias apps a la
+  vez.
+- **El interruptor protege la interfaz, no el archivo**: `settings.json` es de
+  tu usuario, así que quien ya tenga una terminal en tu sesión puede editarlo o
+  terminar los procesos `app-access-locker`. AAL frena a quien tiene el teclado,
+  no a código que corre como tú.
 - La verificación corre en CPU (~15 ms detección + ~35 ms firma por lectura);
   en modo bloqueado, a 2 lecturas/s, es un consumo pequeño pero continuo.
 
